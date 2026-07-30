@@ -851,7 +851,12 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(1)
     elif cmd == "query":
         if len(sys.argv) < 3:
-            print("Usage: graphify query \"<question>\" [--dfs] [--context C] [--budget N] [--graph path]", file=sys.stderr)
+            print(
+                "Usage: graphify query \"<question>\" [--dfs | --spread] "
+                "[--profile focused|explore] [--decay N] [--threshold N] "
+                "[--context C] [--budget N] [--graph path]",
+                file=sys.stderr,
+            )
             sys.exit(1)
         from graphify.serve import _query_graph_text
         from graphify.security import sanitize_label
@@ -860,9 +865,16 @@ def dispatch_command(cmd: str) -> None:
 
         question = sys.argv[2]
         use_dfs = "--dfs" in sys.argv
+        use_spread = "--spread" in sys.argv
+        if use_dfs and use_spread:
+            print("error: --dfs and --spread are mutually exclusive", file=sys.stderr)
+            sys.exit(1)
         budget = 2000
         graph_path = _default_graph_path()
         context_filters: list[str] = []
+        activation_profile = "focused"
+        activation_decay: float | None = None
+        activation_threshold: float | None = None
         args = sys.argv[3:]
         i = 0
         while i < len(args):
@@ -885,6 +897,40 @@ def dispatch_command(cmd: str) -> None:
                 i += 2
             elif args[i].startswith("--context="):
                 context_filters.append(args[i].split("=", 1)[1])
+                i += 1
+            elif args[i] == "--profile" and i + 1 < len(args):
+                activation_profile = args[i + 1]
+                i += 2
+            elif args[i].startswith("--profile="):
+                activation_profile = args[i].split("=", 1)[1]
+                i += 1
+            elif args[i] == "--decay" and i + 1 < len(args):
+                try:
+                    activation_decay = float(args[i + 1])
+                except ValueError:
+                    print("error: --decay must be a number", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--decay="):
+                try:
+                    activation_decay = float(args[i].split("=", 1)[1])
+                except ValueError:
+                    print("error: --decay must be a number", file=sys.stderr)
+                    sys.exit(1)
+                i += 1
+            elif args[i] == "--threshold" and i + 1 < len(args):
+                try:
+                    activation_threshold = float(args[i + 1])
+                except ValueError:
+                    print("error: --threshold must be a number", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--threshold="):
+                try:
+                    activation_threshold = float(args[i].split("=", 1)[1])
+                except ValueError:
+                    print("error: --threshold must be a number", file=sys.stderr)
+                    sys.exit(1)
                 i += 1
             elif args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
@@ -926,6 +972,11 @@ def dispatch_command(cmd: str) -> None:
             except TypeError:
                 G = json_graph.node_link_graph(_raw)
             try:
+                from graphify.reflect import load_learning_overlay as _load_overlay
+                G.graph["_learning_overlay"] = _load_overlay(gp)
+            except Exception:
+                G.graph["_learning_overlay"] = {}
+            try:
                 from graphify.build import graph_has_legacy_ids as _legacy
                 if _legacy(_raw.get("nodes", [])):
                     print(
@@ -941,15 +992,22 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(1)
         import time as _time
         _t0 = _time.perf_counter()
-        _mode = "dfs" if use_dfs else "bfs"
-        _result = _query_graph_text(
-            G,
-            question,
-            mode=_mode,
-            depth=2,
-            token_budget=budget,
-            context_filters=context_filters,
-        )
+        _mode = "spread" if use_spread else "dfs" if use_dfs else "bfs"
+        try:
+            _result = _query_graph_text(
+                G,
+                question,
+                mode=_mode,
+                depth=2,
+                token_budget=budget,
+                context_filters=context_filters,
+                activation_profile=activation_profile,
+                activation_decay=activation_decay,
+                activation_threshold=activation_threshold,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(1)
         querylog.log_query(
             kind="query",
             question=question,
@@ -958,6 +1016,9 @@ def dispatch_command(cmd: str) -> None:
             mode=_mode,
             depth=2,
             token_budget=budget,
+            activation_profile=activation_profile if _mode == "spread" else None,
+            activation_decay=activation_decay if _mode == "spread" else None,
+            activation_threshold=activation_threshold if _mode == "spread" else None,
             duration_ms=(_time.perf_counter() - _t0) * 1000,
         )
         _touch_query_stamp(gp)

@@ -182,6 +182,55 @@ def test_query_dfs_flag(tmp_path):
     assert r.returncode == 0, r.stderr
 
 
+def test_query_spread_flags(tmp_path):
+    _make_graph(tmp_path)
+    r = _run([
+        "query", "Transformer", "--spread", "--profile", "explore",
+        "--decay", "0.7", "--threshold", "0.02",
+    ], tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "Traversal: SPREAD profile=explore decay=0.7 threshold=0.02" in r.stdout
+
+
+def test_query_rejects_invalid_spread_profile(tmp_path):
+    _make_graph(tmp_path)
+    r = _run(["query", "Transformer", "--spread", "--profile", "reckless"], tmp_path)
+    assert r.returncode != 0
+    assert "unknown activation profile" in r.stderr
+
+
+def test_query_rejects_out_of_range_spread_parameters(tmp_path):
+    _make_graph(tmp_path)
+    r = _run(["query", "Transformer", "--spread", "--decay", "1.1"], tmp_path)
+    assert r.returncode != 0
+    assert "decay must be between 0 and 1" in r.stderr
+
+
+def test_query_spread_loads_learning_sidecar(tmp_path):
+    out = _make_graph(tmp_path)
+    sidecar = {
+        "version": 1,
+        "nodes": {
+            "n_layernorm": {
+                "status": "preferred",
+                "score": 1.0,
+                "source_file": "",
+                "code_fingerprint": "",
+            }
+        },
+    }
+    (out / ".graphify_learning.json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+    r = _run([
+        "query", "Transformer", "--spread", "--decay", "0.5", "--threshold", "0",
+    ], tmp_path)
+
+    assert r.returncode == 0, r.stderr
+    layernorm = next(line for line in r.stdout.splitlines() if line.startswith("NODE LayerNorm"))
+    assert "learning=preferred" in layernorm
+    assert "activation=0.3125" in layernorm
+
+
 def test_query_budget_flag(tmp_path):
     _make_graph(tmp_path)
     r = _run(["query", "test", "--budget", "500"], tmp_path)

@@ -793,7 +793,15 @@ def _dfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], lis
     return visited, edges_seen
 
 
-def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_budget: int = 2000, *, seeds: list[str] | None = None) -> str:
+def _subgraph_to_text(
+    G: nx.Graph,
+    nodes: set[str],
+    edges: list[tuple],
+    token_budget: int = 2000,
+    *,
+    seeds: list[str] | None = None,
+    activation_scores: dict[str, float] | None = None,
+) -> str:
     """Render subgraph as text, cutting at token_budget (approx 3 chars/token).
 
     seeds: exact-match nodes rendered first before the degree-sorted expansion,
@@ -829,10 +837,19 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                     dist[nb] = hop
                     nxt.append(nb)
         frontier = nxt
-    ordered = seed_hits + sorted(
-        nodes - seed_set,
-        key=lambda n: (dist.get(n, 1 << 30), -G.degree(n), str(n)),
-    )
+    if activation_scores is None:
+        ordered = seed_hits + sorted(
+            nodes - seed_set,
+            key=lambda n: (dist.get(n, 1 << 30), -G.degree(n), str(n)),
+        )
+    else:
+        # Spreading activation is already a relevance ranking. Keep exact query
+        # seeds first, then render strongest activation first; node id closes
+        # the key so graph insertion order can never affect output.
+        ordered = seed_hits + sorted(
+            nodes - seed_set,
+            key=lambda n: (-activation_scores.get(str(n), 0.0), str(n)),
+        )
     for nid in ordered:
         d = G.nodes[nid]
         # Every LLM-derived field passes through sanitize_label before being
@@ -848,12 +865,15 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             status = sanitize_label(str(entry.get("status", "")))
             if status:
                 learning_suffix = f" learning={status}{':stale' if entry.get('stale') else ''}"
+        activation_suffix = ""
+        if activation_scores is not None:
+            activation_suffix = f" activation={activation_scores.get(str(nid), 0.0):g}"
         line = (
             f"NODE {sanitize_label(d.get('label', nid))} "
             f"[src={sanitize_label(str(d.get('source_file', '')))} "
             f"loc={sanitize_label(str(d.get('source_location', '')))} "
             f"community={sanitize_label(str(d.get('community_name') or d.get('community', '')))}"
-            f"{learning_suffix}]"
+            f"{learning_suffix}{activation_suffix}]"
         )
         lines.append(line)
     for u, v in edges:
@@ -956,7 +976,13 @@ def _query_graph_text(
     depth: int = 3,
     token_budget: int = 2000,
     context_filters: list[str] | None = None,
+    activation_profile: str = "focused",
+    activation_decay: float | None = None,
+    activation_threshold: float | None = None,
 ) -> str:
+    # Reject unknown modes rather than silently treating typos as BFS.
+    if mode not in {"bfs", "dfs", "spread"}:
+        raise ValueError("unknown traversal mode %r; choose one of: bfs, dfs, spread" % mode)
     terms = _query_terms(question)
     # One graph scoring pass produces both the combined ranking (used to drive
     # the gap-based seed selection below) and the per-token singleton winners
@@ -970,9 +996,46 @@ def _query_graph_text(
         return "No matching nodes found."
     resolved_filters, filter_source = _resolve_context_filters(question, context_filters)
     traversal_graph = _filter_graph_by_context(G, resolved_filters)
-    nodes, edges = _dfs(traversal_graph, start_nodes, depth) if mode == "dfs" else _bfs(traversal_graph, start_nodes, depth)
+    activation_scores = None
+    if mode == "spread":
+        from graphify.activation import spread
+
+        profiles = {
+            "focused": (0.5, 0.05),
+            "explore": (0.8, 0.01),
+        }
+        if activation_profile not in profiles:
+            raise ValueError(
+                f"unknown activation profile {activation_profile!r}; "
+                f"choose one of: {', '.join(sorted(profiles))}"
+            )
+        default_decay, default_threshold = profiles[activation_profile]
+        decay = default_decay if activation_decay is None else float(activation_decay)
+        threshold = default_threshold if activation_threshold is None else float(activation_threshold)
+        ranked = {node: score for score, node in qs.ranked}
+        result = spread(
+            traversal_graph,
+            {node: ranked[node] for node in start_nodes},
+            decay=decay,
+            threshold=threshold,
+            max_depth=depth,
+            overlay=G.graph.get("_learning_overlay", {}),
+        )
+        activation_scores = result.scores
+        nodes, edges = set(result.scores), result.edges
+        traversal_header = (
+            f"Traversal: SPREAD profile={activation_profile} decay={decay:g} "
+            f"threshold={threshold:g} depth={depth}"
+        )
+    else:
+        nodes, edges = (
+            _dfs(traversal_graph, start_nodes, depth)
+            if mode == "dfs"
+            else _bfs(traversal_graph, start_nodes, depth)
+        )
+        traversal_header = f"Traversal: {mode.upper()} depth={depth}"
     header_parts = [
-        f"Traversal: {mode.upper()} depth={depth}",
+        traversal_header,
         f"Start: {[G.nodes[n].get('label', n) for n in start_nodes]}",
     ]
     if resolved_filters:
@@ -982,7 +1045,14 @@ def _query_graph_text(
     # Pass the seeds so the queried symbol renders first and survives truncation
     # (#BUG2): a branch merge had silently dropped this argument, leaving the
     # seed-first ordering as dead code.
-    return header + _subgraph_to_text(traversal_graph, nodes, edges, token_budget, seeds=start_nodes)
+    return header + _subgraph_to_text(
+        traversal_graph,
+        nodes,
+        edges,
+        token_budget,
+        seeds=start_nodes,
+        activation_scores=activation_scores,
+    )
 
 
 def _find_node(G: nx.Graph, label: str) -> list[str]:
@@ -1194,15 +1264,36 @@ def _build_server(graph_path: str):
         _tools = [
             types.Tool(
                 name="query_graph",
-                description="Search the knowledge graph using BFS or DFS. Returns relevant nodes and edges as text context.",
+                description=(
+                    "Search the knowledge graph using BFS, DFS, or deterministic "
+                    "spreading activation. Returns relevant nodes and edges as text context."
+                ),
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "question": {"type": "string", "description": "Natural language question or keyword search"},
-                        "mode": {"type": "string", "enum": ["bfs", "dfs"], "default": "bfs",
-                                 "description": "bfs=broad context, dfs=trace a specific path"},
+                        "mode": {"type": "string", "enum": ["bfs", "dfs", "spread"], "default": "bfs",
+                                 "description": "bfs=broad context, dfs=trace a path, spread=weighted associative activation"},
                         "depth": {"type": "integer", "default": 3, "description": "Traversal depth (1-6)"},
                         "token_budget": {"type": "integer", "default": 2000, "description": "Max output tokens"},
+                        "activation_profile": {
+                            "type": "string",
+                            "enum": ["focused", "explore"],
+                            "default": "focused",
+                            "description": "Named spread profile; ignored for bfs/dfs",
+                        },
+                        "activation_decay": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1,
+                            "description": "Optional spread decay override",
+                        },
+                        "activation_threshold": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1,
+                            "description": "Optional spread pruning threshold override",
+                        },
                         "context_filter": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -1339,6 +1430,9 @@ def _build_server(graph_path: str):
         depth = min(int(arguments.get("depth", 3)), 6)
         budget = int(arguments.get("token_budget", 2000))
         context_filter = arguments.get("context_filter")
+        activation_profile = arguments.get("activation_profile", "focused")
+        activation_decay = arguments.get("activation_decay")
+        activation_threshold = arguments.get("activation_threshold")
         _t0 = _time.perf_counter()
         result = _query_graph_text(
             G,
@@ -1347,6 +1441,9 @@ def _build_server(graph_path: str):
             depth=depth,
             token_budget=budget,
             context_filters=context_filter,
+            activation_profile=activation_profile,
+            activation_decay=activation_decay,
+            activation_threshold=activation_threshold,
         )
         querylog.log_query(
             kind="mcp_query",
@@ -1356,6 +1453,9 @@ def _build_server(graph_path: str):
             mode=mode,
             depth=depth,
             token_budget=budget,
+            activation_profile=activation_profile if mode == "spread" else None,
+            activation_decay=activation_decay if mode == "spread" else None,
+            activation_threshold=activation_threshold if mode == "spread" else None,
             duration_ms=(_time.perf_counter() - _t0) * 1000,
         )
         return result

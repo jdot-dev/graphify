@@ -582,6 +582,70 @@ def test_query_graph_text_heuristic_context_filter_changes_traversal():
     assert "build" not in text
 
 
+def test_query_graph_text_spread_mode_ranks_by_activation():
+    graph = nx.Graph()
+    graph.add_node("seed", label="seed", source_file="seed.py", source_location="L1")
+    graph.add_node("strong", label="strong", source_file="strong.py", source_location="L1")
+    graph.add_node("weak", label="weak", source_file="weak.py", source_location="L1")
+    graph.add_edge("seed", "strong", confidence="EXTRACTED", relation="calls")
+    graph.add_edge("seed", "weak", confidence="AMBIGUOUS", relation="mentions")
+
+    text = _query_graph_text(
+        graph,
+        "seed",
+        mode="spread",
+        depth=1,
+        activation_profile="focused",
+        activation_decay=0.5,
+        activation_threshold=0.0,
+    )
+
+    assert "Traversal: SPREAD profile=focused decay=0.5 threshold=0" in text
+    assert "activation=1" in text
+    assert text.index("NODE strong") < text.index("NODE weak")
+
+
+def test_query_graph_text_spread_uses_nonstale_learning_overlay():
+    graph = nx.Graph()
+    graph.add_node("seed", label="seed", source_file="seed.py", source_location="L1")
+    graph.add_node("preferred", label="preferred", source_file="preferred.py", source_location="L1")
+    graph.add_node("plain", label="plain", source_file="plain.py", source_location="L1")
+    graph.add_edge("seed", "preferred", confidence="EXTRACTED", relation="calls")
+    graph.add_edge("seed", "plain", confidence="EXTRACTED", relation="calls")
+    graph.graph["_learning_overlay"] = {
+        "preferred": {"status": "preferred", "score": 1.0, "stale": False},
+    }
+
+    text = _query_graph_text(
+        graph,
+        "seed",
+        mode="spread",
+        depth=1,
+        activation_decay=0.5,
+        activation_threshold=0.0,
+    )
+
+    assert text.index("NODE preferred") < text.index("NODE plain")
+    assert "NODE preferred [" in text and "activation=0.3125" in text
+
+
+def test_mcp_query_graph_schema_exposes_spread_mode(tmp_path):
+    mcp_types = pytest.importorskip("mcp.types")
+    import asyncio
+    from graphify.serve import _build_server
+
+    server = _build_server(str(tmp_path / "missing-graph.json"))
+    request = mcp_types.ListToolsRequest(method="tools/list")
+    result = asyncio.run(server.request_handlers[mcp_types.ListToolsRequest](request))
+    query_tool = next(tool for tool in result.root.tools if tool.name == "query_graph")
+    properties = query_tool.inputSchema["properties"]
+
+    assert properties["mode"]["enum"] == ["bfs", "dfs", "spread"]
+    assert properties["activation_profile"]["enum"] == ["focused", "explore"]
+    assert properties["activation_decay"]["minimum"] == 0
+    assert properties["activation_decay"]["maximum"] == 1
+
+
 # --- _load_graph ---
 
 def test_load_graph_roundtrip(tmp_path):

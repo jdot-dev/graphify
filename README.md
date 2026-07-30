@@ -442,6 +442,9 @@ graphify-out/cost.json        # local only
 # query the graph from the terminal
 graphify query "show the auth flow"
 graphify query "what connects DigestAuth to Response?" --graph graphify-out/graph.json
+# weighted associative traversal: focused (default) or wider exploration
+graphify query "what relates auth to sessions?" --spread --profile focused
+graphify query "find distant architectural links" --spread --profile explore
 
 # expose the graph as an MCP server (for repeated tool-call access)
 python -m graphify.serve graphify-out/graph.json
@@ -455,7 +458,7 @@ python -m graphify.serve graphify-out/graph.json --transport http --port 8080
 python -m graphify.serve graphify-out/graph.json --transport http --host 0.0.0.0 --api-key "$SECRET"
 ```
 
-The MCP server gives your assistant structured access: `query_graph`, `get_node`, `get_neighbors`, `shortest_path`, `list_prs`, `get_pr_impact`, `triage_prs`.
+The MCP server gives your assistant structured access: `query_graph`, `get_node`, `get_neighbors`, `shortest_path`, `list_prs`, `get_pr_impact`, `triage_prs`. `query_graph` accepts `mode: "spread"` plus `activation_profile: "focused" | "explore"`; optional `activation_decay` and `activation_threshold` values override the profile within the `0..1` range.
 
 ### Shared HTTP server
 
@@ -655,6 +658,7 @@ graphify extract ./raw --code-only # index code only — local AST, no API key (
 
 /graphify query "what connects attention to the optimizer?"
 /graphify query "..." --dfs --budget 1500
+/graphify query "..." --spread --profile focused
 /graphify path "DigestAuth" "Response"
 /graphify explain "SwinTransformer"
 
