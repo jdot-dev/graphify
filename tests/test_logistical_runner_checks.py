@@ -8,6 +8,7 @@ from uuid import UUID
 import pytest
 
 from graphify.logistical_consumer import ENVELOPE_SCHEMA, compute_envelope_id, validate_manifest
+from graphify.logistical_consumer import consume_directory, load_graph
 from scripts import run_logistical_canary as runner
 
 
@@ -139,6 +140,61 @@ def test_scroll_points_follows_qdrant_pagination_shape_and_clears_stale_offset()
     ]
 
 
+def test_scroll_points_fails_closed_on_repeated_next_page_offset() -> None:
+    pages = iter(
+        [
+            _scroll_page(
+                [
+                    {"payload": {"sourceId": "source-a", "chunk_id": "a-1"}},
+                ],
+                "offset-1",
+            ),
+            _scroll_page(
+                [
+                    {"payload": {"sourceId": "source-b", "chunk_id": "b-1"}},
+                ],
+                "offset-1",
+            ),
+        ]
+    )
+
+    def fake_http_json(url: str, payload: dict) -> dict:
+        return next(pages)
+
+    with pytest.raises(RuntimeError, match="repeated next_page_offset"):
+        runner._scroll_qdrant_point_identities(
+            "http://127.0.0.1:6333",
+            "isolated_collection",
+            http_json=fake_http_json,
+            limit=1,
+        )
+
+
+def test_scroll_points_fails_closed_on_empty_progress_page() -> None:
+    pages = iter(
+        [
+            _scroll_page(
+                [
+                    {"payload": {"sourceId": "source-a", "chunk_id": "a-1"}},
+                ],
+                "offset-1",
+            ),
+            _scroll_page([], "offset-2"),
+        ]
+    )
+
+    def fake_http_json(url: str, payload: dict) -> dict:
+        return next(pages)
+
+    with pytest.raises(RuntimeError, match="empty progress"):
+        runner._scroll_qdrant_point_identities(
+            "http://127.0.0.1:6333",
+            "isolated_collection",
+            http_json=fake_http_json,
+            limit=1,
+        )
+
+
 @pytest.mark.parametrize(
     ("actual", "expected", "error"),
     [
@@ -186,3 +242,110 @@ def test_exact_identity_check_accepts_exact_multiset() -> None:
         ("source-b", "b-1"),
     ]
     runner._assert_exact_qdrant_identities(list(expected), expected)
+
+
+def test_select_planned_rollback_manifest_uses_fixture_plan_source(tmp_path: Path) -> None:
+    planned = _manifest(
+        source_id="canary-document-aster-v1",
+        content="shared-plan",
+        path="/tmp/document/plan.md",
+        chunks=("doc-1",),
+    )
+    mirror = _manifest(
+        source_id="canary-document-aster-mirror-v1",
+        content="shared-plan",
+        path="/tmp/document-mirror/plan.md",
+        chunks=("mirror-1",),
+    )
+    _write_manifest(tmp_path, planned)
+    _write_manifest(tmp_path, mirror)
+
+    selection = runner._select_planned_rollback_manifest(
+        tmp_path,
+        {"expected": {"rollback_source_id": "canary-document-aster-v1"}},
+    )
+
+    assert selection["source_id"] == "canary-document-aster-v1"
+    assert selection["manifest"]["envelope_id"] == planned["envelope_id"]
+    assert selection["path"].name == f"{planned['envelope_id'].removeprefix('sha256:')}.json"
+
+
+def test_select_planned_rollback_manifest_rejects_missing_source(tmp_path: Path) -> None:
+    mirror = _manifest(
+        source_id="canary-document-aster-mirror-v1",
+        content="shared-plan",
+        path="/tmp/document-mirror/plan.md",
+        chunks=("mirror-1",),
+    )
+    _write_manifest(tmp_path, mirror)
+
+    with pytest.raises(RuntimeError, match="rollback_source_id .* found 0 manifests"):
+        runner._select_planned_rollback_manifest(
+            tmp_path,
+            {"expected": {"rollback_source_id": "canary-document-aster-v1"}},
+        )
+
+
+def test_select_planned_rollback_manifest_rejects_duplicate_source(tmp_path: Path) -> None:
+    first = _manifest(
+        source_id="canary-document-aster-v1",
+        content="shared-plan-a",
+        path="/tmp/document/plan-a.md",
+        chunks=("doc-1",),
+    )
+    second = _manifest(
+        source_id="canary-document-aster-v1",
+        content="shared-plan-b",
+        path="/tmp/document/plan-b.md",
+        chunks=("doc-2",),
+    )
+    _write_manifest(tmp_path, first)
+    _write_manifest(tmp_path, second)
+
+    with pytest.raises(RuntimeError, match="rollback_source_id .* found 2 manifests"):
+        runner._select_planned_rollback_manifest(
+            tmp_path,
+            {"expected": {"rollback_source_id": "canary-document-aster-v1"}},
+        )
+
+
+def test_execute_planned_rollback_receipt_uses_planned_source_id(tmp_path: Path) -> None:
+    outbox = tmp_path / "outbox"
+    overlay = tmp_path / "overlay"
+    planned = _manifest(
+        source_id="canary-document-aster-v1",
+        content="shared-plan",
+        path="/tmp/document/plan.md",
+        chunks=("doc-1",),
+    )
+    mirror = _manifest(
+        source_id="canary-document-aster-mirror-v1",
+        content="shared-plan",
+        path="/tmp/document-mirror/plan.md",
+        chunks=("mirror-1",),
+    )
+    _write_manifest(outbox, planned)
+    _write_manifest(outbox, mirror)
+    consume_directory(outbox, overlay, application_timestamp="2026-07-31T13:30:00Z")
+
+    receipt = runner._execute_planned_rollback(
+        outbox,
+        overlay,
+        {"expected": {"rollback_source_id": "canary-document-aster-v1"}},
+        rollback_timestamp="2026-07-31T13:42:00Z",
+        restore_timestamp="2026-07-31T13:43:00Z",
+    )
+
+    artifact_node = f"artifact:{planned['artifact']['content_hash']}"
+    assert receipt["rollback"]["source_id"] == "canary-document-aster-v1"
+    assert receipt["restore"] == {"accepted": 1, "replayed": 0}
+    assert receipt["after_supporting_sources"] == ["canary-document-aster-mirror-v1"]
+    assert receipt["restored_supporting_sources"] == [
+        "canary-document-aster-mirror-v1",
+        "canary-document-aster-v1",
+    ]
+    assert f"manifest:{planned['envelope_id']}" in load_graph(overlay)
+    assert load_graph(overlay).nodes[artifact_node]["supporting_source_ids"] == [
+        "canary-document-aster-mirror-v1",
+        "canary-document-aster-v1",
+    ]

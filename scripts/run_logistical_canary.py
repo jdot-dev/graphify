@@ -81,6 +81,7 @@ def _scroll_qdrant_point_identities(
     scroll_url = f"{qdrant_url.rstrip('/')}/collections/{collection}/points/scroll"
     offset: Any = None
     identities: list[QdrantIdentity] = []
+    seen_offsets: list[Any] = []
 
     while True:
         payload = {"limit": limit, "with_payload": True, "with_vector": False}
@@ -99,9 +100,87 @@ def _scroll_qdrant_point_identities(
                 identities.append((None, None))
                 continue
             identities.append((point_payload.get("sourceId"), point_payload.get("chunk_id")))
-        offset = result.get("next_page_offset")
-        if offset is None:
+        next_offset = result.get("next_page_offset")
+        if next_offset is None:
             return identities
+        if not points:
+            raise RuntimeError(f"Qdrant scroll empty progress at offset {offset!r}")
+        if next_offset == offset or any(next_offset == seen for seen in seen_offsets):
+            raise RuntimeError(f"Qdrant scroll repeated next_page_offset: {next_offset!r}")
+        seen_offsets.append(next_offset)
+        offset = next_offset
+
+
+def _select_planned_rollback_manifest(outbox: Path, plan: Mapping[str, Any]) -> dict[str, Any]:
+    expected = plan.get("expected")
+    if not isinstance(expected, Mapping):
+        raise RuntimeError("fixture plan missing expected section")
+    source_id = expected.get("rollback_source_id")
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise RuntimeError("fixture plan expected.rollback_source_id must be a non-empty string")
+
+    matches: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted(outbox.glob("*.json")):
+        manifest = validate_manifest(json.loads(path.read_text()))
+        if manifest["job"]["source_id"] == source_id:
+            matches.append((path, manifest))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"rollback_source_id {source_id!r} found {len(matches)} manifests in {outbox}"
+        )
+
+    path, manifest = matches[0]
+    envelope_id = manifest["envelope_id"]
+    if not ENVELOPE_ID_RE.fullmatch(envelope_id):
+        raise RuntimeError(f"unsafe envelope_id for rollback_source_id {source_id!r}: {envelope_id}")
+    canonical_path = outbox / (envelope_id.removeprefix("sha256:") + ".json")
+    if path != canonical_path:
+        raise RuntimeError(
+            f"rollback_source_id {source_id!r} resolved non-canonical manifest path: {path.name}"
+        )
+    return {"source_id": source_id, "manifest": manifest, "path": canonical_path}
+
+
+def _execute_planned_rollback(
+    outbox: Path,
+    overlay: Path,
+    plan: Mapping[str, Any],
+    *,
+    rollback_timestamp: str,
+    restore_timestamp: str,
+) -> dict[str, Any]:
+    selection = _select_planned_rollback_manifest(outbox, plan)
+    manifest = selection["manifest"]
+    artifact_node = f"artifact:{manifest['artifact']['content_hash']}"
+    before_graph = load_graph(overlay)
+    before_sources = (
+        before_graph.nodes[artifact_node]["supporting_source_ids"] if artifact_node in before_graph else []
+    )
+    rollback = rollback_source(
+        overlay,
+        selection["source_id"],
+        application_timestamp=rollback_timestamp,
+    )
+    after_graph = load_graph(overlay)
+    after_sources = (
+        after_graph.nodes[artifact_node]["supporting_source_ids"] if artifact_node in after_graph else []
+    )
+    restored = consume_manifest(selection["path"], overlay, application_timestamp=restore_timestamp)
+    restored_graph = load_graph(overlay)
+    restored_sources = (
+        restored_graph.nodes[artifact_node]["supporting_source_ids"]
+        if artifact_node in restored_graph
+        else []
+    )
+    return {
+        "before_supporting_sources": before_sources,
+        "rollback": rollback,
+        "shared_artifact_survived": artifact_node in after_graph,
+        "after_supporting_sources": after_sources,
+        "restore": restored,
+        "restored_supporting_sources": restored_sources,
+        "stable_manifest_id": f"manifest:{manifest['envelope_id']}" in restored_graph,
+    }
 
 
 def _assert_exact_qdrant_identities(
@@ -248,35 +327,13 @@ def main() -> int:
     }
     (receipt_dir / "restart-reload.json").write_text(json.dumps(restart, indent=2) + "\n")
 
-    mirror = next(
-        json.loads(path.read_text())
-        for path in outbox.glob("*.json")
-        if json.loads(path.read_text())["job"]["source_id"] == "canary-document-aster-mirror-v1"
-    )
-    mirror_envelope_id = mirror["envelope_id"]
-    if not ENVELOPE_ID_RE.fullmatch(mirror_envelope_id):
-        raise RuntimeError(f"unsafe envelope_id: {mirror_envelope_id}")
-    mirror_path = outbox / (mirror_envelope_id.removeprefix("sha256:") + ".json")
-    artifact_node = f"artifact:{mirror['artifact']['content_hash']}"
-    before_sources = load_graph(overlay).nodes[artifact_node]["supporting_source_ids"]
-    rollback = rollback_source(
+    rollback_receipt = _execute_planned_rollback(
+        outbox,
         overlay,
-        "canary-document-aster-mirror-v1",
-        application_timestamp="2026-07-31T13:42:00Z",
+        plan,
+        rollback_timestamp="2026-07-31T13:42:00Z",
+        restore_timestamp="2026-07-31T13:43:00Z",
     )
-    after_graph = load_graph(overlay)
-    after_sources = after_graph.nodes[artifact_node]["supporting_source_ids"]
-    restored = consume_manifest(mirror_path, overlay, application_timestamp="2026-07-31T13:43:00Z")
-    restored_graph = load_graph(overlay)
-    rollback_receipt = {
-        "before_supporting_sources": before_sources,
-        "rollback": rollback,
-        "shared_artifact_survived": artifact_node in after_graph,
-        "after_supporting_sources": after_sources,
-        "restore": restored,
-        "restored_supporting_sources": restored_graph.nodes[artifact_node]["supporting_source_ids"],
-        "stable_manifest_id": f"manifest:{mirror['envelope_id']}" in restored_graph,
-    }
     (receipt_dir / "rollback-replay.json").write_text(json.dumps(rollback_receipt, indent=2) + "\n")
 
     # Prove malformed/conflicting inputs fail closed against a fresh isolated state.
@@ -393,7 +450,8 @@ def main() -> int:
         == {item["class"] for item in plan["sources"]},
         "unique_artifact_count": len(unique_artifacts) == plan["expected"]["unique_artifacts"],
         "qdrant_point_count": collection_info.get("points_count") == expected_manifest_count,
-        "rollback_exact": set(after_sources) == {"canary-document-aster-v1"},
+        "rollback_exact": set(rollback_receipt["after_supporting_sources"])
+        == {"canary-document-aster-mirror-v1"},
         "restore_stable": rollback_receipt["stable_manifest_id"]
         and set(rollback_receipt["restored_supporting_sources"])
         == {"canary-document-aster-v1", "canary-document-aster-mirror-v1"},
