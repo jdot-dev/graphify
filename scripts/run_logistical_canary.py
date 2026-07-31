@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from copy import deepcopy
@@ -20,7 +21,11 @@ from graphify.logistical_consumer import (
     provenance_for_chunks,
     rollback_source,
     state_bytes,
+    validate_manifest,
 )
+
+
+ENVELOPE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _sha(data: bytes) -> str:
@@ -71,7 +76,7 @@ def main() -> int:
     expected_sources = {item["source_id"]: item for item in plan["sources"]}
     paths = list(outbox.glob("*.json"))
     expected_manifest_count = len(paths)
-    valid_manifests = [json.loads(path.read_text()) for path in paths]
+    valid_manifests = [validate_manifest(json.loads(path.read_text())) for path in paths]
     actual_sources = {item["job"]["source_id"] for item in valid_manifests}
     if expected_manifest_count != plan["expected"]["manifests"]:
         raise RuntimeError(
@@ -130,14 +135,14 @@ def main() -> int:
         "state_sha256": _sha(state_bytes(overlay)),
         "graph_sha256": _sha(graph_bytes(overlay)),
         "ledger_sha256": _sha(ledger_bytes(overlay)),
-        "byte_identical": all(
-            (
-                first["state_sha256"] == _sha(state_bytes(overlay)),
-                first["graph_sha256"] == _sha(graph_bytes(overlay)),
-                first["ledger_sha256"] == _sha(ledger_bytes(overlay)),
-            )
-        ),
     }
+    second["byte_identical"] = all(
+        (
+            first["state_sha256"] == second["state_sha256"],
+            first["graph_sha256"] == second["graph_sha256"],
+            first["ledger_sha256"] == second["ledger_sha256"],
+        )
+    )
     (receipt_dir / "replay.json").write_text(json.dumps(second, indent=2) + "\n")
 
     vector = json.loads(args.query_vector.read_text())["vector"]
@@ -169,7 +174,10 @@ def main() -> int:
         for path in outbox.glob("*.json")
         if json.loads(path.read_text())["job"]["source_id"] == "canary-document-aster-mirror-v1"
     )
-    mirror_path = outbox / (mirror["envelope_id"].removeprefix("sha256:") + ".json")
+    mirror_envelope_id = mirror["envelope_id"]
+    if not ENVELOPE_ID_RE.fullmatch(mirror_envelope_id):
+        raise RuntimeError(f"unsafe envelope_id: {mirror_envelope_id}")
+    mirror_path = outbox / (mirror_envelope_id.removeprefix("sha256:") + ".json")
     artifact_node = f"artifact:{mirror['artifact']['content_hash']}"
     before_sources = load_graph(overlay).nodes[artifact_node]["supporting_source_ids"]
     rollback = rollback_source(
@@ -198,8 +206,11 @@ def main() -> int:
     negative_overlay = negative / "overlay"
     negative_outbox.mkdir(parents=True, exist_ok=True)
     negative_manifest = valid_manifests[0]
+    negative_envelope_id = negative_manifest["envelope_id"]
+    if not ENVELOPE_ID_RE.fullmatch(negative_envelope_id):
+        raise RuntimeError(f"unsafe envelope_id: {negative_envelope_id}")
     negative_path = negative_outbox / (
-        negative_manifest["envelope_id"].removeprefix("sha256:") + ".json"
+        negative_envelope_id.removeprefix("sha256:") + ".json"
     )
     negative_path.write_text(json.dumps(negative_manifest))
     consume_manifest(negative_path, negative_overlay, application_timestamp=applied)
@@ -303,8 +314,10 @@ def main() -> int:
         == {item["class"] for item in plan["sources"]},
         "unique_artifact_count": len(unique_artifacts) == plan["expected"]["unique_artifacts"],
         "qdrant_point_count": collection_info.get("points_count") == expected_manifest_count,
-        "rollback_exact": after_sources == ["canary-document-aster-v1"],
-        "restore_stable": rollback_receipt["stable_manifest_id"],
+        "rollback_exact": set(after_sources) == {"canary-document-aster-v1"},
+        "restore_stable": rollback_receipt["stable_manifest_id"]
+        and set(rollback_receipt["restored_supporting_sources"])
+        == {"canary-document-aster-v1", "canary-document-aster-mirror-v1"},
     }
     final = {"checks": checks, "passed": all(checks.values())}
     (receipt_dir / "canary-summary.json").write_text(json.dumps(final, indent=2) + "\n")
