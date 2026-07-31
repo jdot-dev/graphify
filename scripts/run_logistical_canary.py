@@ -7,9 +7,11 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
+from typing import Any, Callable, Iterable, Mapping
 from urllib.request import Request, urlopen
 
 from graphify.logistical_consumer import (
@@ -26,6 +28,7 @@ from graphify.logistical_consumer import (
 
 
 ENVELOPE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+QdrantIdentity = tuple[str | None, str | None]
 
 
 def _sha(data: bytes) -> str:
@@ -54,6 +57,79 @@ def _qdrant_search(qdrant_url: str, collection: str, vector: list[float], limit:
         {"vector": vector, "limit": limit, "with_payload": True, "with_vector": False},
     )
     return list(body.get("result", []))
+
+
+def _fresh_consume_passed(receipt: Mapping[str, Any], *, expected_manifest_count: int) -> bool:
+    return dict(receipt) == {"accepted": expected_manifest_count, "replayed": 0}
+
+
+def _expected_qdrant_identities(manifests: Iterable[Mapping[str, Any]]) -> list[tuple[str, str]]:
+    return [
+        (str(manifest["job"]["source_id"]), str(chunk_id))
+        for manifest in manifests
+        for chunk_id in manifest["index"]["chunk_ids"]
+    ]
+
+
+def _scroll_qdrant_point_identities(
+    qdrant_url: str,
+    collection: str,
+    *,
+    http_json: Callable[[str, dict], dict] = _http_json,
+    limit: int = 1000,
+) -> list[QdrantIdentity]:
+    scroll_url = f"{qdrant_url.rstrip('/')}/collections/{collection}/points/scroll"
+    offset: Any = None
+    identities: list[QdrantIdentity] = []
+
+    while True:
+        payload = {"limit": limit, "with_payload": True, "with_vector": False}
+        if offset is not None:
+            payload["offset"] = offset
+        body = http_json(scroll_url, payload)
+        result = body.get("result")
+        if not isinstance(result, dict):
+            raise RuntimeError("Qdrant scroll response missing result object")
+        points = result.get("points")
+        if not isinstance(points, list):
+            raise RuntimeError("Qdrant scroll response missing result.points list")
+        for point in points:
+            point_payload = point.get("payload") if isinstance(point, dict) else None
+            if not isinstance(point_payload, dict):
+                identities.append((None, None))
+                continue
+            identities.append((point_payload.get("sourceId"), point_payload.get("chunk_id")))
+        offset = result.get("next_page_offset")
+        if offset is None:
+            return identities
+
+
+def _assert_exact_qdrant_identities(
+    actual: Iterable[QdrantIdentity],
+    expected: Iterable[tuple[str, str]],
+) -> None:
+    actual_list = list(actual)
+    expected_list: list[QdrantIdentity] = list(expected)
+    malformed = sorted(
+        identity
+        for identity in actual_list
+        if not isinstance(identity[0], str)
+        or not identity[0].strip()
+        or not isinstance(identity[1], str)
+        or not identity[1].strip()
+    )
+    actual_counter: Counter[QdrantIdentity] = Counter(
+        identity for identity in actual_list if identity not in malformed
+    )
+    expected_counter: Counter[QdrantIdentity] = Counter(expected_list)
+    duplicates = sorted(identity for identity, count in actual_counter.items() if count > 1)
+    missing = sorted((expected_counter - actual_counter).elements())
+    extra = sorted((actual_counter - expected_counter).elements())
+    if malformed or missing or extra or duplicates:
+        raise RuntimeError(
+            "Qdrant identity mismatch: "
+            f"missing={missing}; extra={extra}; duplicates={duplicates}; malformed={malformed}"
+        )
 
 
 def main() -> int:
@@ -98,6 +174,9 @@ def main() -> int:
         raise RuntimeError(
             f"expected {expected_manifest_count} Qdrant points, found {collection_info.get('points_count')}"
         )
+    expected_identities = _expected_qdrant_identities(valid_manifests)
+    actual_identities = _scroll_qdrant_point_identities(args.qdrant_url, args.collection)
+    _assert_exact_qdrant_identities(actual_identities, expected_identities)
     class_receipt = []
     for manifest in sorted(valid_manifests, key=lambda item: item["job"]["source_id"]):
         source_id = manifest["job"]["source_id"]
@@ -296,11 +375,11 @@ def main() -> int:
     (receipt_dir / "restart-reload.json").write_text(json.dumps(restart, indent=2) + "\n")
 
     checks = {
-        "accepted_manifests": first["receipt"] in (
-            {"accepted": expected_manifest_count, "replayed": 0},
-            {"accepted": 0, "replayed": expected_manifest_count},
+        "accepted_manifests_fresh": _fresh_consume_passed(
+            first["receipt"], expected_manifest_count=expected_manifest_count
         ),
         "replay_byte_identical": second["byte_identical"],
+        "qdrant_exact_identities": True,
         "qdrant_retrieval": bool(expected),
         "provenance_paths": bool(provenance["paths"]),
         "spread_reaches_source": any(node.startswith("source:") for node in provenance["activation"]["scores"]),
